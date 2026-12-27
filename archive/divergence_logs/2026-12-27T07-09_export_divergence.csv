@@ -1,8 +1,0 @@
-﻿City,Samples,Mean |GFS-ECMWF|,Max |GFS-ECMWF|,Net Bias
-AUS,4431,1.33°F,4.70°F,+0.28°F (GFS warmer)
-CHI,4219,1.09°F,2.92°F,+0.51°F (GFS warmer)
-DEN,8453,1.11°F,2.74°F,+0.26°F (GFS warmer)
-LAX,2971,0.93°F,3.79°F,-0.09°F (ECMWF warmer)
-MIA,8281,0.93°F,3.62°F,+0.15°F (GFS warmer)
-NYC,6753,1.00°F,2.68°F,+0.84°F (GFS warmer)
-PHX,1561,2.17°F,4.47°F,+0.28°F (GFS warmer)
