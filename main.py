@@ -22,7 +22,7 @@ CHANGELOG:
  13. TARGET DATE FIX: Target date parsed strictly from ticker (%y%b%d) with station-local
      solar heating cutoffs.
  14. CONSERVATIVE PROBABILITY CONSENSUS: Trading edge, Kelly fraction, and take-profit
-     targets now evaluate min(p_gaussian, p_empirical).
+     targets evaluated min(p_gaussian, p_empirical) (updated to 50/50 blend in v5.9).
  15. NEW: fetch_orderbook sums full notional depth across every price level
      (yes_depth_usd / no_depth_usd).
  16. NEW: Two-cycle confirmation window (_PENDING_CONFIRMATION).
@@ -43,20 +43,23 @@ CHANGELOG:
  29. UPDATE (v5.7): D+0 horizon gate (MAX_ENTRY_LEAD_DAYS = 0), mandatory live HRRR on D+0,
      station-local solar stop-loss, universal ground-truth verification & 14-day rolling bias.
  30. UPDATE (v5.8 - Payoff & Exit Calibration from 55-Trade v5.7 Audit):
-     - Capped MAX_ENTRY_PRICE_CENTS from 45c down to 25c (15c-25c clean pre-noon entries went
-       16W-7L / 69.6% WR while 26c-45c entries went 10W-8L / -661c).
-     - Upgraded implausible_edge_vs_liquidity (>=20% edge vs >=$500 opposing NO depth) from a
-       0.25x dampener to a HARD VETO (5W-8L / 38.5% WR / -342c in v5.7).
-     - Cut off new entries at noon station-local (MAX_LOCAL_ENTRY_HOUR = 12, down from 16) to
-       stop buying stale brackets against live afternoon ASOS observations while preserving the
-       high-performing 00:00-11:59 local window (75% WR overnight once implausible/>25c pruned).
-     - Fixed _check_thesis() blind spot on interior [X, X+1] brackets by adding a 25% RELATIVE
-       probability drop trigger (THESIS_DETERIORATION_REL_DROP = 0.25) alongside the 15-pt drop.
-     - Added Market Drawdown Stop-Loss (MARKET_STOP_LOSS_DRAWDOWN_FRACTION = 0.50 after 30 min
-       open, cur_bid >= 4c) and moved LOCAL_SOLAR_STOP_LOSS_HOUR earlier from 15:00 to 13:00
-       (1:00 PM local) so failing positions salvage ~50% instead of riding to 0c settlement.
-     - Fixed telemetry status bug where past closed trades triggered POSITION_ALREADY_ACTIVE on
-       subsequent days.
+     - Capped MAX_ENTRY_PRICE_CENTS from 45c down to 25c.
+     - Upgraded implausible_edge_vs_liquidity (>=20% edge vs >=$500 opposing NO depth) to HARD VETO.
+     - Cut off new entries at noon station-local (MAX_LOCAL_ENTRY_HOUR = 12).
+     - Added 25% relative probability drop trigger in _check_thesis().
+     - Added 50% Market Drawdown Stop-Loss and 1:00 PM local solar stop-loss.
+     - Fixed telemetry status bug for past closed trades.
+ 31. UPDATE (v5.9 - Payoff, Probability Blend, Slippage TP & Fee Accounting Patch):
+     - Replaced hard min(p_gaussian, p_empirical) with a 50/50 blend (blend_model_probs)
+       so interior [X, X+1] brackets are no longer artificially capped at ~38.3% by SIGMA_FLOOR.
+     - Rebalanced payoff & exit timing: moved LOCAL_SOLAR_STOP_LOSS_HOUR from 13 to 15 (3:00 PM),
+       extended MARKET_STOP_LOSS_MIN_OPEN_MINUTES from 30m to 90m, raised TP_EDGE_CAPTURE_FRACTION
+       to 0.65, and widened TP caps to +14c (cheap) / +18c (standard).
+     - Dampened noisy station bias shifts: widened MODEL_RELIABILITY_ROLLING_WINDOW from 14 to 30
+       and tightened MAX_BIAS_CORRECTION_F from 4.0F to 1.5F.
+     - Fixed slippage desync: recompute take_profit_cents from actual fill_price after simulate_fill().
+     - Added Kalshi taker fee accounting (kalshi_taker_fee_cents, $0.0001 centicent rounding)
+       to entry margin, early exits (TP/SL), and realized P&L ($0 fee on settlement).
 """
 
 import os
@@ -92,61 +95,61 @@ KELLY_FRACTION = 0.125                 # 1/8th Kelly
 TAKER_EDGE_HURDLE = 0.06               # min (p_effective - ask - fees) required to enter
 MAX_SINGLE_TRADE_FRACTION = 0.10       # capped at 10% to protect payoff ratio
 
-# --- Entry Price Fences & Horizon / Time Gates (v5.8) -----------------------
+# --- Entry Price Fences & Horizon / Time Gates (v5.9) -----------------------
 MIN_ENTRY_PRICE_CENTS = 15             # 15c floor avoids deep OTM lottery tickets
-MAX_ENTRY_PRICE_CENTS = 25             # v5.8: capped at 25c (prunes 26c-45c -661c drag)
+MAX_ENTRY_PRICE_CENTS = 25             # capped at 25c
 MAX_ENTRY_LEAD_DAYS = 0                # D+0 only (prevents D+1 from locking out D+0 winners)
-MAX_LOCAL_ENTRY_HOUR = 12              # v5.8: block new entries at/after 12:00 PM local (afternoon ASOS trap)
+MAX_LOCAL_ENTRY_HOUR = 12              # block new entries at/after 12:00 PM local (afternoon ASOS trap)
 D1_SIGMA_FLOOR = 3.2                   # fallback sigma floor if MAX_ENTRY_LEAD_DAYS is ever raised > 0
 REQUIRE_HRRR_ON_D0 = True              # require valid 3km HRRR read before entering D+0
 TAIL_EXTRA_EDGE_HURDLE = 0.04          # require +4% extra edge on tail [<, X] / [>, X] contracts
 
-# --- Adverse Selection Vetoes & HRRR Disagreement (v5.8) --------------------
+# --- Adverse Selection Vetoes & HRRR Disagreement ---------------------------
 DEEP_LIQUIDITY_FLOOR_USD = 500.0       # opposing-side notional depth considered genuinely deep
-IMPLAUSIBLE_EDGE_THRESHOLD_PTS = 20.0  # v5.8: >=20% edge vs >=$500 opposing depth is now a HARD VETO
-VETO_IMPLAUSIBLE_EDGE_VS_DEPTH = True  # v5.8: hard-block adverse selection against deep NO books
+IMPLAUSIBLE_EDGE_THRESHOLD_PTS = 20.0  # >=20% edge vs >=$500 opposing depth is a HARD VETO
+VETO_IMPLAUSIBLE_EDGE_VS_DEPTH = True  # hard-block adverse selection against deep NO books
 IMPLAUSIBLE_EDGE_SIZE_DAMPENER = 0.25  # fallback dampener only if hard veto is toggled False
 HRRR_VETO_SIZE_DAMPENER = 0.50         # cuts size by 50% on HRRR disagreement (shallow books)
 
 ENTRY_CONFIRMATION_WINDOW_SECONDS = 600
 _PENDING_CONFIRMATION: dict = {}
-MAX_DRAWDOWN_HALT_FRACTION = 0.50      
+MAX_DRAWDOWN_HALT_FRACTION = 0.50
 THESIS_DETERIORATION_DROP_PTS = 15.0   # absolute percentage-point drop trigger (catches tails)
-THESIS_DETERIORATION_REL_DROP = 0.25   # v5.8: 25% relative drop trigger (catches interior brackets)
-MIN_ENSEMBLE_MEMBERS_FULL_CONF = 5     
+THESIS_DETERIORATION_REL_DROP = 0.25   # 25% relative drop trigger (catches interior brackets)
+MIN_ENSEMBLE_MEMBERS_FULL_CONF = 5
 SMALL_SAMPLE_SIGMA_INFLATION = 1.25
 SIGMA_FLOOR = 2.0                      # realistic D+0 station uncertainty floor
-WEATHER_CACHE_TTL_SECONDS = 900        
+WEATHER_CACHE_TTL_SECONDS = 900
 
-# --- Stop-Loss & Proactive Thesis Exit (v5.8 Multi-Layer Protection) --------
-LOCAL_SOLAR_STOP_LOSS_HOUR = 13        # v5.8: 1:00 PM station-local cutoff (down from 15:00)
+# --- Stop-Loss & Proactive Thesis Exit (v5.9 Rebalanced) --------------------
+LOCAL_SOLAR_STOP_LOSS_HOUR = 15        # v5.9: 3:00 PM station-local cutoff (up from 13:00)
 STOP_LOSS_FALLBACK_HOURS = 36.0        # safety fallback if timezone resolution ever fails
 STOP_LOSS_MIN_SALVAGE_BID_CENTS = 4    # never dump into 1c-3c market-maker penny bids
 THESIS_EXIT_MIN_BID_CENTS = 6          # exit early on thesis deterioration while bid is still >= 6c
-MARKET_STOP_LOSS_DRAWDOWN_FRACTION = 0.50  # v5.8: hard exit if live bid drops to <= 50% of entry price
-MARKET_STOP_LOSS_MIN_OPEN_MINUTES = 30.0   # v5.8: 30-min grace window to ignore post-fill spread noise
+MARKET_STOP_LOSS_DRAWDOWN_FRACTION = 0.50  # hard exit if live bid drops to <= 50% of entry price
+MARKET_STOP_LOSS_MIN_OPEN_MINUTES = 90.0   # v5.9: 90-min grace window to ignore post-fill spread noise
 
-# --- Take-Profit Scaling (Partial Edge Convergence) -------------------------
-TP_EDGE_CAPTURE_FRACTION = 0.50        # capture 50% of model-to-ask spread for high hit rate
+# --- Take-Profit Scaling (v5.9 Widened Edge Capture) ------------------------
+TP_EDGE_CAPTURE_FRACTION = 0.65        # v5.9: capture 65% of model-to-ask spread (up from 50%)
 TP_MIN_GAIN_CENTS = 6                  # minimum profit target (+6c) to clear fees & risk
-TP_MAX_GAIN_CHEAP_CENTS = 9            # cap required gain at +9c for 15c-19c entries
-TP_MAX_GAIN_STANDARD_CENTS = 12        # cap required gain at +12c for 20c-25c entries
+TP_MAX_GAIN_CHEAP_CENTS = 14           # v5.9: cap required gain at +14c for 15c-19c entries (up from 9c)
+TP_MAX_GAIN_STANDARD_CENTS = 18        # v5.9: cap required gain at +18c for 20c-25c entries (up from 12c)
 
 # --- Cheap-entry dampener ---------------------------------------------------
 CHEAP_ENTRY_PRICE_THRESHOLD_CENTS = 18.0
 CHEAP_ENTRY_SIZE_DAMPENER = 0.65
 
-# --- Per-city model reliability & rolling bias correction -------------------
+# --- Per-city model reliability & rolling bias correction (v5.9 Dampened) ---
 MODEL_RELIABILITY_MIN_SAMPLES = 5      # minimum settled samples before applying station MAE/bias
-MODEL_RELIABILITY_ROLLING_WINDOW = 14  # use most recent 14 observations per city to track seasonal fronts
-MAX_BIAS_CORRECTION_F = 4.0            # cap signed bias adjustment to +/- 4.0F for safety
+MODEL_RELIABILITY_ROLLING_WINDOW = 30  # v5.9: 30-observation rolling window (up from 14)
+MAX_BIAS_CORRECTION_F = 1.5            # v5.9: cap signed bias adjustment to +/- 1.5F (down from 4.0F)
 
 # --- Simulated fill imperfection --------------------------------------------
 SIMULATE_IMPERFECT_FILLS = True
-PARTIAL_FILL_PROBABILITY = 0.12        
+PARTIAL_FILL_PROBABILITY = 0.12
 PARTIAL_FILL_MIN_FRACTION = 0.70
 PARTIAL_FILL_MAX_FRACTION = 0.95
-SLIPPAGE_PROBABILITY = 0.08            
+SLIPPAGE_PROBABILITY = 0.08
 SLIPPAGE_CENTS = 1
 # ---------------------------------------------------------------------------
 
@@ -257,6 +260,23 @@ _init_recorded_observations()
 # Core Utilities
 # ---------------------------------------------------------------------------
 
+def kalshi_taker_fee_cents(price_cents: float, contracts: int) -> float:
+    """Kalshi standard taker fee in cents: 0.07 * C * P * (1 - P) in dollars
+    (= 7.0 * C * P * (1 - P) in cents), rounded up to $0.0001 (0.01c) precision.
+    Settlement carries $0 fee."""
+    if contracts <= 0 or price_cents <= 0 or price_cents >= 100:
+        return 0.0
+    p = price_cents / 100.0
+    raw_cents = 7.0 * contracts * p * (1.0 - p)
+    return math.ceil(round(raw_cents * 100.0, 6)) / 100.0
+
+def blend_model_probs(p_gaussian: float, p_empirical):
+    """v5.9: 50/50 blend of Gaussian and empirical CDF probabilities so
+    interior [X, X+1] brackets are not artificially capped by SIGMA_FLOOR."""
+    if p_empirical is None:
+        return p_gaussian
+    return 0.5 * p_gaussian + 0.5 * p_empirical
+
 def simulate_fill(requested_contracts: int, requested_price: int):
     filled_contracts = requested_contracts
     fill_price = requested_price
@@ -284,6 +304,7 @@ def calculate_paper_bankroll(vault):
     )
     open_margin = sum(
         float(d.get("entry_price", 0) or 0) * int(d.get("contracts", 0) or 0)
+        + float(d.get("entry_fee_cents", 0.0) or 0.0)
         for d in vault
         if d.get("status") == "OPEN"
     )
@@ -395,7 +416,7 @@ async def fetch_weather_for_city(client: httpx.AsyncClient, lat: float, lon: flo
         vals = []
         gfs_vals = []
         ecmwf_vals = []
-        
+
         for k, v in daily.items():
             if "temperature_2m_max" in k and isinstance(v, list) and idx < len(v):
                 val = v[idx]
@@ -407,16 +428,16 @@ async def fetch_weather_for_city(client: httpx.AsyncClient, lat: float, lon: flo
                         ecmwf_vals.append(f_val)
                     elif "gfs" in k_lower or "member" in k_lower:
                         gfs_vals.append(f_val)
-                        
+
         if not vals:
             continue
-            
+
         mean = float(np.mean(vals))
         n = len(vals)
         sigma = max(float(np.std(vals, ddof=1)), SIGMA_FLOOR) if n > 1 else SIGMA_FLOOR
         if n < MIN_ENSEMBLE_MEMBERS_FULL_CONF:
             sigma *= SMALL_SAMPLE_SIGMA_INFLATION
-            
+
         gfs_mean, gfs_sigma = None, None
         gfs_n = len(gfs_vals)
         if gfs_n > 0:
@@ -434,7 +455,7 @@ async def fetch_weather_for_city(client: httpx.AsyncClient, lat: float, lon: flo
             if ecmwf_n < MIN_ENSEMBLE_MEMBERS_FULL_CONF:
                 ecmwf_sigma *= SMALL_SAMPLE_SIGMA_INFLATION
             ecmwf_sigma = round(ecmwf_sigma, 2)
-            
+
         hrrr_val = round(hrrr_daily_max.get(date_str), 2) if date_str in hrrr_daily_max else None
 
         model_breakdown = {
@@ -516,8 +537,9 @@ async def fetch_market(client: httpx.AsyncClient, ticker: str):
         return None
 
 def apply_station_calibration(mu, sigma, vals, model_breakdown, rel):
-    """Applies inverse-MAE model weighting, signed station bias correction,
-    and historical MAE sigma floor consistently across scan and audit."""
+    """Applies inverse-MAE model weighting, dampened signed station bias correction
+    (capped at +/- MAX_BIAS_CORRECTION_F), and historical MAE sigma floor consistently
+    across scan and audit."""
     if not rel or rel.get("n", 0) < MODEL_RELIABILITY_MIN_SAMPLES:
         return mu, sigma, vals, None, None
 
@@ -547,8 +569,8 @@ def apply_station_calibration(mu, sigma, vals, model_breakdown, rel):
     return mu, sigma, vals, reliability_weighted_mu, rel.get("best_model")
 
 def compute_tp_target(cur_ask: int, p_effective: float) -> int:
-    """Scales take-profit using partial edge convergence (50% of raw edge)
-    capped at +9c for 15c-19c entries and +12c for 20c-25c entries."""
+    """v5.9: Scales take-profit using 65% edge capture, capped at +14c for
+    15c-19c entries and +18c for 20c-25c entries."""
     fair_cents = p_effective * 100.0
     raw_edge_cents = max(0.0, fair_cents - cur_ask)
     max_gain = TP_MAX_GAIN_CHEAP_CENTS if cur_ask < 20 else TP_MAX_GAIN_STANDARD_CENTS
@@ -562,7 +584,7 @@ def model_prob_for_bracket(mu, sigma, floor, cap, vals):
     p_gaussian = None
     p_empirical = None
     bracket_str = None
-    
+
     if floor is not None and cap is not None:
         low_b, high_b = float(floor) - 0.5, float(cap) + 0.5
         p_gaussian = norm.cdf(high_b, mu, sigma) - norm.cdf(low_b, mu, sigma)
@@ -581,7 +603,7 @@ def model_prob_for_bracket(mu, sigma, floor, cap, vals):
         bracket_str = f"[<, {cap}]"
         if vals:
             p_empirical = sum(1 for v in vals if v <= high_b) / len(vals)
-            
+
     return p_gaussian, p_empirical, bracket_str
 
 # ---------------------------------------------------------------------------
@@ -625,7 +647,7 @@ async def audit_vault(client: httpx.AsyncClient, vault: list, weather_cache: dic
             tot = s["realized"] + s["unrealized"]
             scorecard.append([
                 c,
-                f"{s['realized']/100:+.2f} USD ({s['realized']:+.0f}¢)",
+                f"{s['realized']/100:+.2f} USD ({s['realized']:+.1f}¢)",
                 f"{s['unrealized']/100:+.2f} USD",
                 f"{tot/100:+.2f} USD",
                 f"{s['closed']} settled | {s['open']} open"
@@ -639,16 +661,17 @@ async def _audit_one(client, item, audit_rows, weather_cache, reliability=None):
     entry_price = float(item.get("entry_price", 0))
     contracts = int(item.get("contracts", 0))
     tp_target = float(item.get("take_profit_cents", 999))
+    entry_fee = float(item.get("entry_fee_cents", 0.0) or 0.0)
 
     if status in ("CLOSED_TAKE_PROFIT", "CLOSED_STOP_LOSS", "SETTLED"):
         await _maybe_record_ground_truth(client, item)
-        realized = item.get("realized_pnl_cents", 0) or 0
+        realized = float(item.get("realized_pnl_cents", 0) or 0)
         if status == "SETTLED":
             exit_str = "Settled"
         else:
             exit_str = f"Exit: {int(round(item.get('exit_price', 0)))}¢"
         audit_rows.append([city, ticker, item.get("bracket", ""), f"Bought @ {int(round(entry_price))}¢",
-                            exit_str, f"{int(round(realized)):+d}¢", f"CLOSED ({status})"])
+                            exit_str, f"{realized:+.1f}¢", f"CLOSED ({status})"])
         return False
 
     m_data = await fetch_market(client, ticker)
@@ -662,11 +685,14 @@ async def _audit_one(client, item, audit_rows, weather_cache, reliability=None):
 
     if m_status == "finalized" or result_str in ("yes", "no"):
         payout = 100 if result_str == "yes" else 0
-        realized_pnl = (payout - entry_price) * contracts
+        # Kalshi charges $0 settlement fee; only entry taker fee applies
+        realized_pnl = round((payout - entry_price) * contracts - entry_fee, 2)
         item["status"] = "SETTLED"
+        item["exit_fee_cents"] = 0.0
+        item["fees_cents"] = round(entry_fee, 2)
         item["realized_pnl_cents"] = realized_pnl
         item["settlement_result"] = result_str
-        
+
         settled_val = m_data.get("settlement_value") or m_data.get("expiration_value")
         item["settled_temp"] = settled_val
 
@@ -674,15 +700,16 @@ async def _audit_one(client, item, audit_rows, weather_cache, reliability=None):
             "timestamp": datetime.now(timezone.utc).isoformat(), "event": "TRADE_SETTLED",
             "city": city, "ticker": ticker, "bracket": item.get("bracket"),
             "entry_price": entry_price, "contracts": contracts,
+            "entry_fee_cents": entry_fee, "exit_fee_cents": 0.0,
             "result": result_str, "realized_pnl_cents": realized_pnl,
             "forecast_mu": item.get("forecast_mu"),
             "settled_temp": settled_val
         })
-        
+
         await _maybe_record_ground_truth(client, item)
-                    
+
         audit_rows.append([city, ticker, item.get("bracket", ""), f"Bought @ {int(round(entry_price))}¢",
-                            f"Result: {result_str.upper()}", f"{int(round(realized_pnl)):+d}¢",
+                            f"Result: {result_str.upper()}", f"{realized_pnl:+.1f}¢",
                             f"SETTLED {result_str.upper()}"])
         return True
 
@@ -691,10 +718,10 @@ async def _audit_one(client, item, audit_rows, weather_cache, reliability=None):
     if ob["status"] == "error":
         last_bid = item.get("current_bid", 0)
         last_ask = item.get("current_ask", 0)
-        unrealized = item.get("unrealized_pnl_cents", 0)
+        unrealized = float(item.get("unrealized_pnl_cents", 0) or 0)
         audit_rows.append([city, ticker, item.get("bracket", ""), f"Bought @ {int(round(entry_price))}¢",
                             f"{int(round(last_bid))}¢ / {int(round(last_ask))}¢ (STALE)",
-                            f"{int(round(unrealized)):+d}¢ MTM*",
+                            f"{unrealized:+.1f}¢ MTM*",
                             "HOLD (orderbook fetch failed, showing last known quote)"])
         return False
 
@@ -709,7 +736,7 @@ async def _audit_one(client, item, audit_rows, weather_cache, reliability=None):
         mark_bid = item.get("last_valid_bid", entry_price)
         quote_note = " (no live bid -- marked at last seen price)"
 
-    unrealized_pnl = (mark_bid - entry_price) * contracts
+    unrealized_pnl = round((mark_bid - entry_price) * contracts - entry_fee, 2)
 
     if (item.get("current_bid") != cur_bid) or (item.get("current_ask") != cur_ask) or \
        (item.get("unrealized_pnl_cents") != unrealized_pnl):
@@ -721,25 +748,25 @@ async def _audit_one(client, item, audit_rows, weather_cache, reliability=None):
     created_at_str = item.get("created_at")
     elapsed_mins = 0.0
     drift_checks = item.setdefault("drift_checks", {"15m": False, "60m": False})
-    
+
     if created_at_str and status == "OPEN":
         try:
             created_dt = datetime.fromisoformat(created_at_str.replace("Z", "+00:00"))
             elapsed_mins = (datetime.now(timezone.utc) - created_dt).total_seconds() / 60.0
-            
+
             if elapsed_mins >= 15 and not drift_checks.get("15m"):
                 append_drift_log({
                     "timestamp": datetime.now(timezone.utc).isoformat(), "event": "DRIFT_15M",
-                    "city": city, "ticker": ticker, "entry_price": entry_price, 
+                    "city": city, "ticker": ticker, "entry_price": entry_price,
                     "cur_bid": cur_bid, "cur_ask": cur_ask
                 })
                 drift_checks["15m"] = True
                 changed = True
-                
+
             if elapsed_mins >= 60 and not drift_checks.get("60m"):
                 append_drift_log({
                     "timestamp": datetime.now(timezone.utc).isoformat(), "event": "DRIFT_60M",
-                    "city": city, "ticker": ticker, "entry_price": entry_price, 
+                    "city": city, "ticker": ticker, "entry_price": entry_price,
                     "cur_bid": cur_bid, "cur_ask": cur_ask
                 })
                 drift_checks["60m"] = True
@@ -766,61 +793,72 @@ async def _audit_one(client, item, audit_rows, weather_cache, reliability=None):
 
     # 1. Take-Profit Exit
     if cur_bid >= tp_target and cur_bid > 0:
-        realized_pnl = (cur_bid - entry_price) * contracts
+        exit_fee = kalshi_taker_fee_cents(cur_bid, contracts)
+        realized_pnl = round((cur_bid - entry_price) * contracts - entry_fee - exit_fee, 2)
         item["status"] = "CLOSED_TAKE_PROFIT"
         item["exit_price"] = cur_bid
+        item["exit_fee_cents"] = exit_fee
+        item["fees_cents"] = round(entry_fee + exit_fee, 2)
         item["realized_pnl_cents"] = realized_pnl
         append_decision_log({
             "timestamp": datetime.now(timezone.utc).isoformat(), "event": "TAKE_PROFIT_TRIGGERED",
             "city": city, "ticker": ticker, "bracket": item.get("bracket"),
             "entry_price": entry_price, "exit_price": cur_bid, "contracts": contracts,
+            "entry_fee_cents": entry_fee, "exit_fee_cents": exit_fee,
             "realized_pnl_cents": realized_pnl,
         })
         audit_rows.append([city, ticker, item.get("bracket", ""), f"Bought @ {int(round(entry_price))}¢",
-                            f"Sold @ {int(round(cur_bid))}¢", f"{int(round(realized_pnl)):+d}¢",
+                            f"Sold @ {int(round(cur_bid))}¢", f"{realized_pnl:+.1f}¢",
                             f"CLOSED_TAKE_PROFIT (Hit: {int(round(cur_bid))}¢ >= {int(round(tp_target))}¢)"])
         return True
 
-    # 2. Proactive Thesis-Deterioration Stop-Loss (v5.8: absolute OR 25% relative drop)
+    # 2. Proactive Thesis-Deterioration Stop-Loss (absolute OR 25% relative drop)
     if risk_note and cur_bid >= THESIS_EXIT_MIN_BID_CENTS:
-        realized_pnl = (cur_bid - entry_price) * contracts
+        exit_fee = kalshi_taker_fee_cents(cur_bid, contracts)
+        realized_pnl = round((cur_bid - entry_price) * contracts - entry_fee - exit_fee, 2)
         item["status"] = "CLOSED_STOP_LOSS"
         item["exit_price"] = cur_bid
+        item["exit_fee_cents"] = exit_fee
+        item["fees_cents"] = round(entry_fee + exit_fee, 2)
         item["realized_pnl_cents"] = realized_pnl
         append_decision_log({
             "timestamp": datetime.now(timezone.utc).isoformat(), "event": "THESIS_STOP_LOSS_TRIGGERED",
             "city": city, "ticker": ticker, "bracket": item.get("bracket"),
             "entry_price": entry_price, "exit_price": cur_bid, "contracts": contracts,
+            "entry_fee_cents": entry_fee, "exit_fee_cents": exit_fee,
             "note": risk_note, "realized_pnl_cents": realized_pnl,
         })
         audit_rows.append([city, ticker, item.get("bracket", ""), f"Bought @ {int(round(entry_price))}¢",
-                            f"Sold @ {int(round(cur_bid))}¢", f"{int(round(realized_pnl)):+d}¢",
+                            f"Sold @ {int(round(cur_bid))}¢", f"{realized_pnl:+.1f}¢",
                             f"CLOSED_STOP_LOSS (Thesis broke, salvaged @ {int(round(cur_bid))}¢)"])
         return True
 
-    # 3. v5.8 Hard Market Drawdown Stop-Loss (caps -100% settlement wipeouts at ~-50%)
-    # Triggers when live bid drops to <= 50% of entry price (and >= 4c) after 30-min grace window.
+    # 3. Hard Market Drawdown Stop-Loss (v5.9: 90-min grace window)
     drawdown_stop_bid = int(round(entry_price * (1.0 - MARKET_STOP_LOSS_DRAWDOWN_FRACTION)))
     if (elapsed_mins >= MARKET_STOP_LOSS_MIN_OPEN_MINUTES and
             cur_bid >= STOP_LOSS_MIN_SALVAGE_BID_CENTS and
             cur_bid <= drawdown_stop_bid and cur_bid < entry_price):
-        realized_pnl = (cur_bid - entry_price) * contracts
+        exit_fee = kalshi_taker_fee_cents(cur_bid, contracts)
+        realized_pnl = round((cur_bid - entry_price) * contracts - entry_fee - exit_fee, 2)
         item["status"] = "CLOSED_STOP_LOSS"
         item["exit_price"] = cur_bid
+        item["exit_fee_cents"] = exit_fee
+        item["fees_cents"] = round(entry_fee + exit_fee, 2)
         item["realized_pnl_cents"] = realized_pnl
         append_decision_log({
             "timestamp": datetime.now(timezone.utc).isoformat(), "event": "DRAWDOWN_STOP_LOSS_TRIGGERED",
             "city": city, "ticker": ticker, "bracket": item.get("bracket"),
             "entry_price": entry_price, "exit_price": cur_bid, "contracts": contracts,
+            "entry_fee_cents": entry_fee, "exit_fee_cents": exit_fee,
             "drawdown_stop_bid": drawdown_stop_bid, "elapsed_mins": round(elapsed_mins, 1),
             "realized_pnl_cents": realized_pnl,
         })
         audit_rows.append([city, ticker, item.get("bracket", ""), f"Bought @ {int(round(entry_price))}¢",
-                            f"Sold @ {int(round(cur_bid))}¢", f"{int(round(realized_pnl)):+d}¢",
+                            f"Sold @ {int(round(cur_bid))}¢", f"{realized_pnl:+.1f}¢",
                             f"CLOSED_STOP_LOSS (50% drawdown stop: {int(round(cur_bid))}¢ <= {drawdown_stop_bid}¢)"])
         return True
 
-    # 4. v5.8 Station-Local Solar Peak Stop-Loss (1:00 PM station-local cutoff)
+    # 4. Station-Local Solar Peak Stop-Loss (v5.9: 3:00 PM station-local cutoff)
     if cur_bid >= STOP_LOSS_MIN_SALVAGE_BID_CENTS and cur_bid < entry_price:
         target_date_str = item.get("target_date")
         tz_name = CITIES.get(city, {}).get("tz", "UTC")
@@ -848,18 +886,22 @@ async def _audit_one(client, item, audit_rows, weather_cache, reliability=None):
                     pass
 
         if should_solar_stop:
-            realized_pnl = (cur_bid - entry_price) * contracts
+            exit_fee = kalshi_taker_fee_cents(cur_bid, contracts)
+            realized_pnl = round((cur_bid - entry_price) * contracts - entry_fee - exit_fee, 2)
             item["status"] = "CLOSED_STOP_LOSS"
             item["exit_price"] = cur_bid
+            item["exit_fee_cents"] = exit_fee
+            item["fees_cents"] = round(entry_fee + exit_fee, 2)
             item["realized_pnl_cents"] = realized_pnl
             append_decision_log({
                 "timestamp": datetime.now(timezone.utc).isoformat(), "event": "STOP_LOSS_TRIGGERED",
                 "city": city, "ticker": ticker, "bracket": item.get("bracket"),
                 "entry_price": entry_price, "exit_price": cur_bid, "contracts": contracts,
+                "entry_fee_cents": entry_fee, "exit_fee_cents": exit_fee,
                 "reason": stop_reason_str, "realized_pnl_cents": realized_pnl,
             })
             audit_rows.append([city, ticker, item.get("bracket", ""), f"Bought @ {int(round(entry_price))}¢",
-                                f"Sold @ {int(round(cur_bid))}¢", f"{int(round(realized_pnl)):+d}¢",
+                                f"Sold @ {int(round(cur_bid))}¢", f"{realized_pnl:+.1f}¢",
                                 f"CLOSED_STOP_LOSS ({stop_reason_str}, cut into {int(round(cur_bid))}¢ bid)"])
             return True
 
@@ -869,12 +911,12 @@ async def _audit_one(client, item, audit_rows, weather_cache, reliability=None):
 
     audit_rows.append([city, ticker, item.get("bracket", ""), f"Bought @ {int(round(entry_price))}¢",
                         f"{int(round(cur_bid))}¢ / {int(round(cur_ask))}¢",
-                        f"{int(round(unrealized_pnl)):+d}¢ MTM", plan_status])
+                        f"{unrealized_pnl:+.1f}¢ MTM", plan_status])
     return changed
 
 def _check_thesis(item, m_data, weather_cache, reliability=None):
-    """v5.8: Triggers thesis deterioration on EITHER an absolute >=15 pt drop OR
-    a >=25% relative drop from entry_p_model (fixes blind spot on interior [X, X+1] brackets)."""
+    """Triggers thesis deterioration on EITHER an absolute >=15 pt drop OR
+    a >=25% relative drop from entry_p_model using the v5.9 blended probability."""
     entry_p_model = item.get("entry_p_model")
     if entry_p_model is None or entry_p_model <= 0:
         return None
@@ -895,7 +937,7 @@ def _check_thesis(item, m_data, weather_cache, reliability=None):
     if p_gaussian is None:
         return None
 
-    p_effective_pct = (min(p_gaussian, p_empirical) if p_empirical is not None else p_gaussian) * 100.0
+    p_effective_pct = blend_model_probs(p_gaussian, p_empirical) * 100.0
     drop_pts = entry_p_model - p_effective_pct
     rel_drop = drop_pts / entry_p_model
     if drop_pts >= THESIS_DETERIORATION_DROP_PTS or rel_drop >= THESIS_DETERIORATION_REL_DROP:
@@ -909,8 +951,8 @@ def _check_thesis(item, m_data, weather_cache, reliability=None):
 
 def compute_model_reliability():
     """Aggregates ground_truth_verification.jsonl into per-city model MAE and signed bias.
-    Uses a rolling window (MODEL_RELIABILITY_ROLLING_WINDOW = 14 most recent records
-    per city) so signed bias adapts rapidly to seasonal regime shifts."""
+    Uses a rolling window (MODEL_RELIABILITY_ROLLING_WINDOW = 30 most recent records
+    per city) to balance seasonal adaptation against short-term noise."""
     if not os.path.exists(VERIFICATION_LOG_FILE):
         return {}
     try:
@@ -996,7 +1038,7 @@ async def _evaluate_market(client, city_code, m, weather, open_dates, running_ba
         today_local = now_local.strftime("%Y-%m-%d")
         if target_date < today_local:
             return None
-        # v5.8: Cutoff new same-day entries at noon station-local (12:00 PM)
+        # Cutoff new same-day entries at noon station-local (12:00 PM)
         if target_date == today_local and now_local.hour >= MAX_LOCAL_ENTRY_HOUR:
             return None
         lead_days = (datetime.strptime(target_date, "%Y-%m-%d").date() - now_local.date()).days
@@ -1024,29 +1066,29 @@ async def _evaluate_market(client, city_code, m, weather, open_dates, running_ba
     if p_gaussian is None:
         return None
 
-    p_effective = min(p_gaussian, p_empirical) if p_empirical is not None else p_gaussian
+    p_effective = blend_model_probs(p_gaussian, p_empirical)
     is_open = f"{city_code}_{target_date}" in open_dates
     ob = await fetch_orderbook(client, ticker)
 
     if ob["status"] != "ok":
         return {"city": city_code, "ticker": ticker, "bracket": bracket_str, "target_date": target_date,
                 "lead_days": lead_days,
-                "forecast_mu": round(mu, 2), "forecast_sigma": round(sigma, 2), 
+                "forecast_mu": round(mu, 2), "forecast_sigma": round(sigma, 2),
                 "p_model": round(p_gaussian * 100, 1), "p_empirical": round(p_empirical * 100, 1) if p_empirical is not None else None,
                 "p_effective": round(p_effective * 100, 1),
                 "bid": 0, "ask": 0, "ask_qty": 0, "edge": None, "is_open": is_open, "qualified": False}
 
     cur_bid, cur_ask, ask_qty = ob["bid"], ob["ask"], ob["ask_qty"]
     ask_prob = (cur_ask / 100.0) if cur_ask > 0 else 1.0
-    fee_buffer = math.ceil(7.0 * ask_prob * (1.0 - ask_prob)) / 100.0
-    
+    fee_buffer = kalshi_taker_fee_cents(cur_ask, 1) / 100.0
+
     taker_edge = p_effective - ask_prob - fee_buffer
     opposing_depth = ob.get("no_depth_usd", 0.0)
     implausible = bool((taker_edge * 100.0 >= IMPLAUSIBLE_EDGE_THRESHOLD_PTS) and (opposing_depth >= DEEP_LIQUIDITY_FLOOR_USD))
 
     candidate = {"city": city_code, "ticker": ticker, "bracket": bracket_str, "target_date": target_date,
                  "lead_days": lead_days,
-                 "forecast_mu": round(mu, 2), "forecast_sigma": round(sigma, 2), 
+                 "forecast_mu": round(mu, 2), "forecast_sigma": round(sigma, 2),
                  "p_model": round(p_gaussian * 100, 1), "p_empirical": round(p_empirical * 100, 1) if p_empirical is not None else None,
                  "p_effective": round(p_effective * 100, 1),
                  "bid": cur_bid, "ask": cur_ask, "ask_qty": ask_qty, "edge": round(taker_edge * 100, 1),
@@ -1093,7 +1135,7 @@ async def _evaluate_market(client, city_code, m, weather, open_dates, running_ba
         candidate["vetoed_by_hrrr_and_depth"] = True
         return candidate
 
-    # v5.8: Hard veto implausible >=20% edge against >=$500 opposing NO depth (38.5% WR in v5.7)
+    # Hard veto implausible >=20% edge against >=$500 opposing NO depth
     if VETO_IMPLAUSIBLE_EDGE_VS_DEPTH and implausible:
         candidate["vetoed_by_implausible_edge"] = True
         return candidate
@@ -1131,7 +1173,7 @@ async def _evaluate_market(client, city_code, m, weather, open_dates, running_ba
 
 async def scan_and_enter(client: httpx.AsyncClient, vault: list, weather_cache: dict, reliability: dict = None):
     current_bankroll = calculate_paper_bankroll(vault)
-    running_bankroll = current_bankroll  
+    running_bankroll = current_bankroll
     # One-and-Done Guard: block re-entry on any city+target_date already traded
     open_dates = {
         f"{d['city']}_{d['target_date']}"
@@ -1152,7 +1194,7 @@ async def scan_and_enter(client: httpx.AsyncClient, vault: list, weather_cache: 
 
     halted = current_bankroll <= STARTING_PAPER_BANKROLL * (1 - MAX_DRAWDOWN_HALT_FRACTION)
     if halted:
-        print(f"[RISK HALT] Bankroll ({current_bankroll}¢) has breached the drawdown limit.")
+        print(f"[RISK HALT] Bankroll ({current_bankroll:.1f}¢) has breached the drawdown limit.")
 
     telemetry_summary = {"timestamp": datetime.now(timezone.utc).isoformat(), "halted": halted, "cities": []}
 
@@ -1200,7 +1242,7 @@ async def scan_and_enter(client: httpx.AsyncClient, vault: list, weather_cache: 
         for m in markets:
             if m.get("ticker") in open_tickers:
                 continue
-                
+
             try:
                 candidate = await _evaluate_market(client, city_code, m, weather, open_dates, running_bankroll, reliability)
             except Exception as e:
@@ -1238,15 +1280,19 @@ async def scan_and_enter(client: httpx.AsyncClient, vault: list, weather_cache: 
             else:
                 _PENDING_CONFIRMATION.pop(best["ticker"], None)
                 filled_contracts, fill_price, fill_note = simulate_fill(best["contracts"], best["ask"])
-                cost = fill_price * filled_contracts
-                
+                # v5.9: Recompute take-profit from actual fill_price after slippage, and account for taker fee
+                tp_target = compute_tp_target(fill_price, best["p_effective"] / 100.0)
+                entry_fee = kalshi_taker_fee_cents(fill_price, filled_contracts)
+                cost = fill_price * filled_contracts + entry_fee
+
                 vault.append({
                     "city": best["city"], "target_date": best["target_date"], "ticker": best["ticker"],
                     "bracket": best["bracket"], "entry_price": fill_price, "contracts": filled_contracts,
-                    "take_profit_cents": best["tp_target"], "current_bid": fill_price, "current_ask": fill_price,
-                    "last_valid_bid": fill_price, "unrealized_pnl_cents": 0, "status": "OPEN",
-                    "realized_pnl_cents": None, 
-                    "entry_p_model": best["p_effective"], 
+                    "entry_fee_cents": entry_fee, "exit_fee_cents": None, "fees_cents": entry_fee,
+                    "take_profit_cents": tp_target, "current_bid": fill_price, "current_ask": fill_price,
+                    "last_valid_bid": fill_price, "unrealized_pnl_cents": round(-entry_fee, 2), "status": "OPEN",
+                    "realized_pnl_cents": None,
+                    "entry_p_model": best["p_effective"],
                     "entry_p_gaussian": best["p_model"],
                     "entry_p_empirical": best["p_empirical"],
                     "entry_opposing_depth_usd": best.get("no_depth_usd", 0.0),
@@ -1268,7 +1314,7 @@ async def scan_and_enter(client: httpx.AsyncClient, vault: list, weather_cache: 
                 running_bankroll -= cost
                 vault_updated = True
                 save_vault(vault)
-                
+
                 fill_suffix = f" [SIMULATED FILL ISSUE: {fill_note}]" if fill_note else ""
                 dampener_bits = []
                 if best.get("implausible_edge_vs_liquidity"):
@@ -1278,25 +1324,26 @@ async def scan_and_enter(client: httpx.AsyncClient, vault: list, weather_cache: 
                 if best.get("cheap_entry_dampened"):
                     dampener_bits.append("cheap entry")
                 dampener_suffix = f" [SIZE DAMPENED: {', '.join(dampener_bits)}]" if dampener_bits else ""
-                city_telemetry["status"] = f"ENTERED: {best['ticker']} @ {fill_price}¢ x {filled_contracts}{fill_suffix}{dampener_suffix}"
+                city_telemetry["status"] = f"ENTERED: {best['ticker']} @ {fill_price}¢ x {filled_contracts} (TP: {tp_target}¢, Fee: {entry_fee:.2f}¢){fill_suffix}{dampener_suffix}"
                 print(f"   [ENTERED] {best['ticker']} ({best['bracket']}) @ {fill_price}¢ x {filled_contracts} "
-                      f"contracts (Edge: {best['edge']}%, bankroll left this cycle: {running_bankroll:.0f}¢)"
-                      f"{fill_suffix}{dampener_suffix}")
+                      f"contracts (Edge: {best['edge']}%, TP: {tp_target}¢, Fee: {entry_fee:.2f}¢, "
+                      f"bankroll left this cycle: {running_bankroll:.1f}¢){fill_suffix}{dampener_suffix}")
 
                 append_decision_log({
                     "timestamp": datetime.now(timezone.utc).isoformat(), "event": "ORDER_ENTERED",
                     "city": best["city"], "ticker": best["ticker"], "bracket": best["bracket"],
                     "target_date": best["target_date"], "lead_days": best.get("lead_days", 0),
                     "forecast_mu": best["forecast_mu"],
-                    "forecast_sigma": best["forecast_sigma"], 
+                    "forecast_sigma": best["forecast_sigma"],
                     "opposing_depth_usd": best.get("no_depth_usd", 0.0),
                     "implausible_edge_vs_liquidity": best.get("implausible_edge_vs_liquidity", False),
                     "p_effective": best["p_effective"],
-                    "p_model": best["p_model"], 
+                    "p_model": best["p_model"],
                     "p_empirical": best["p_empirical"],
                     "requested_ask": best["ask"], "requested_contracts": best["contracts"], "ask_qty": best["ask_qty"],
                     "fill_price": fill_price, "filled_contracts": filled_contracts, "fill_note": fill_note,
-                    "edge": best["edge"], "tp_target": best["tp_target"],
+                    "entry_fee_cents": entry_fee,
+                    "edge": best["edge"], "tp_target": tp_target,
                     "gfs_mu": best.get("gfs_mu"), "gfs_sigma": best.get("gfs_sigma"),
                     "ecmwf_mu": best.get("ecmwf_mu"), "ecmwf_sigma": best.get("ecmwf_sigma"),
                     "hrrr_max": best.get("hrrr_max"),
@@ -1339,9 +1386,9 @@ async def scan_and_enter(client: httpx.AsyncClient, vault: list, weather_cache: 
                     "timestamp": datetime.now(timezone.utc).isoformat(), "event": "REJECTED_LOW_EDGE",
                     "city": city_code, "ticker": top["ticker"], "bracket": top["bracket"],
                     "target_date": top["target_date"], "forecast_mu": top["forecast_mu"],
-                    "forecast_sigma": top["forecast_sigma"], 
+                    "forecast_sigma": top["forecast_sigma"],
                     "p_effective": top["p_effective"],
-                    "p_model": top["p_model"], 
+                    "p_model": top["p_model"],
                     "p_empirical": top["p_empirical"],
                     "bid": top["bid"], "ask": top["ask"], "edge": top["edge"],
                     "gfs_mu": top.get("gfs_mu"), "gfs_sigma": top.get("gfs_sigma"),
@@ -1362,7 +1409,7 @@ async def scan_and_enter(client: httpx.AsyncClient, vault: list, weather_cache: 
 async def run_cycle():
     active_names = [c["name"] for code, c in CITIES.items() if code not in BLACKLISTED_CITIES]
     print("=" * 80)
-    print(f" KALSHI MULTI-CITY QUANT SCANNER & VAULT (v5.8) | {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}")
+    print(f" KALSHI MULTI-CITY QUANT SCANNER & VAULT (v5.9) | {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}")
     print(f" Active Entry Scope: {', '.join(active_names)} | D+{MAX_ENTRY_LEAD_DAYS} | Local Cutoff < {MAX_LOCAL_ENTRY_HOUR}:00 | Band {MIN_ENTRY_PRICE_CENTS}¢-{MAX_ENTRY_PRICE_CENTS}¢")
     if BLACKLISTED_CITIES:
         print(f" Blacklisted (Shadow Only): {', '.join(sorted(BLACKLISTED_CITIES))}")
@@ -1374,7 +1421,7 @@ async def run_cycle():
     weather_cache = {}
     reliability = compute_model_reliability()
     limits = httpx.Limits(max_keepalive_connections=10, max_connections=20)
-    
+
     async with httpx.AsyncClient(limits=limits) as client:
         await audit_vault(client, vault, weather_cache, reliability)
         print("-" * 80)
