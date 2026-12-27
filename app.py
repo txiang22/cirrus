@@ -50,6 +50,7 @@ VERIF_FILE = "ground_truth_verification.jsonl"
 DECISION_LOG_FILE = "decision_log.jsonl"
 DRIFT_LOG_FILE = "drift_log.jsonl"
 STARTING_BANKROLL = 100.0
+RELIABILITY_ROLLING_WINDOW = 30
 
 def load_data():
     vault = []
@@ -59,7 +60,7 @@ def load_data():
                 vault = json.load(f)
         except Exception:
             vault = []
-            
+
     telemetry = {}
     if os.path.exists(TELEMETRY_FILE):
         try:
@@ -67,7 +68,7 @@ def load_data():
                 telemetry = json.load(f)
         except Exception:
             telemetry = {}
-            
+
     return vault, telemetry
 
 vault, telemetry = load_data()
@@ -99,6 +100,7 @@ open_trades = [d for d in vault if d.get("status") == "OPEN"]
 
 realized_pnl = sum(float(d.get("realized_pnl_cents", 0) or 0) for d in closed_trades)
 unrealized_pnl = sum(float(d.get("unrealized_pnl_cents", 0) or 0) for d in open_trades)
+total_fees = sum(float(d.get("fees_cents", d.get("entry_fee_cents", 0)) or 0) for d in vault)
 simulated_equity = STARTING_BANKROLL + ((realized_pnl + unrealized_pnl) / 100.0)
 
 won_trades = sum(1 for d in closed_trades if float(d.get("realized_pnl_cents", 0) or 0) > 0)
@@ -119,10 +121,10 @@ with k1:
 with k2:
     st.markdown(f"""
     <div class="metric-card">
-        <div style="color: #8b949e; font-size: 13px;">Total Realized P&L</div>
-        <div class="metric-val">{int(round(realized_pnl)):+d}¢</div>
+        <div style="color: #8b949e; font-size: 13px;">Total Realized P&L (Net)</div>
+        <div class="metric-val">{realized_pnl:+.1f}¢</div>
         <div class="{'metric-sub-green' if realized_pnl >= 0 else 'metric-sub-red'}">
-            {'+' if realized_pnl >= 0 else ''}{(realized_pnl/100.0)/STARTING_BANKROLL*100.0:.1f}%
+            {'+' if realized_pnl >= 0 else ''}{(realized_pnl/100.0)/STARTING_BANKROLL*100.0:.1f}% · Fees: {total_fees:.1f}¢
         </div>
     </div>
     """, unsafe_allow_html=True)
@@ -131,7 +133,7 @@ with k3:
     st.markdown(f"""
     <div class="metric-card">
         <div style="color: #8b949e; font-size: 13px;">Unrealized MTM P&L</div>
-        <div class="metric-val">{int(round(unrealized_pnl)):+d}¢</div>
+        <div class="metric-val">{unrealized_pnl:+.1f}¢</div>
         <div class="{'metric-sub-green' if unrealized_pnl >= 0 else 'metric-sub-red'}">
             {'+' if unrealized_pnl >= 0 else ''}{unrealized_pnl/100.0:.2f} USD
         </div>
@@ -164,19 +166,19 @@ if telemetry and "cities" in telemetry:
         name = c.get("name", "N/A")
         status = c.get("status", "N/A")
         top = c.get("top_candidate") or {}
-        
+
         fc_str = "N/A"
         gfs_str = "—"
         ecm_str = "—"
         hrrr_str = "—"
-        
+
         if c.get("forecast"):
             first_date = list(c["forecast"].keys())[0]
             f_data = c["forecast"][first_date]
             mu = f_data.get("mean", 0)
             sig = f_data.get("sigma", 0)
             fc_str = f"{mu}°F (±{sig}°)"
-            
+
             # Model Breakdown extraction
             if "gfs" in f_data and f_data["gfs"].get("mean") is not None:
                 gfs_str = f"{f_data['gfs']['mean']}°F (±{f_data['gfs']['sigma']}°)"
@@ -186,9 +188,15 @@ if telemetry and "cities" in telemetry:
                 hrrr_str = f"{f_data['hrrr']['max']}°F"
 
         bracket = top.get("bracket", "—")
-        p_model = top.get('p_model')
-        p_empirical = top.get('p_empirical')
-        if top and p_model is not None:
+        p_eff = top.get("p_effective")
+        p_model = top.get("p_model")
+        p_empirical = top.get("p_empirical")
+        if top and p_eff is not None:
+            if p_model is not None and p_empirical is not None:
+                fair_val = f"{p_eff}¢ ({p_model}g / {p_empirical}e)"
+            else:
+                fair_val = f"{p_eff}¢"
+        elif top and p_model is not None:
             fair_val = f"{p_model}¢"
             if p_empirical is not None:
                 fair_val += f" / {p_empirical}¢ emp."
@@ -220,7 +228,7 @@ if telemetry and "cities" in telemetry:
     tdf = pd.DataFrame(matrix_rows)
     st.dataframe(tdf, use_container_width=True, hide_index=True)
 else:
-    st.info("Scanner telemetry file initializing... will populate on next test.py sweep.")
+    st.info("Scanner telemetry file initializing... will populate on next main.py sweep.")
 
 # --- 📌 OPEN POSITIONS (WITH LIVE BID/ASK & MTM) ---
 st.subheader("📌 Open Positions")
@@ -232,7 +240,7 @@ if open_trades:
         ask = t.get("current_ask", 0)
         last_valid = t.get("last_valid_bid", entry)
         risk_flag = t.get("risk_flag")
-        
+
         if bid > 0 and ask > 0:
             market_str = f"{bid}¢ / {ask}¢"
         elif bid > 0 and ask == 0:
@@ -241,14 +249,18 @@ if open_trades:
             market_str = f"— / {ask}¢ (Mark: {last_valid}¢)"
         else:
             market_str = f"No Live Book (Mark: {last_valid}¢)"
-        
+
         mtm = t.get("unrealized_pnl_cents", None)
-        mtm_str = f"{int(round(mtm)):+d}¢" if mtm is not None else "—"
-        
+        mtm_str = f"{float(mtm):+.1f}¢" if mtm is not None else "—"
+
+        fees = t.get("fees_cents", t.get("entry_fee_cents", 0.0)) or 0.0
+        fee_str = f"{float(fees):.2f}¢" if fees else "—"
+
         tp = t.get("take_profit_cents", None)
         tp_str = f"{int(round(tp))}¢" if tp is not None else "—"
+        stop_str = f"{int(round(entry * 0.5))}¢"
 
-        status_col = f"HOLD (TP: {tp_str})"
+        status_col = f"HOLD (TP: {tp_str} | Stop: {stop_str})"
         if risk_flag:
             status_col += f" ⚠️ {risk_flag}"
 
@@ -263,7 +275,9 @@ if open_trades:
 
         damp_notes = []
         if t.get("cheap_entry_dampened"):
-            damp_notes.append("Cheap entry (0.5×)")
+            damp_notes.append("Cheap entry (0.65×)")
+        if t.get("hrrr_dampened"):
+            damp_notes.append("HRRR disagreement (0.5×)")
         if t.get("implausible_edge_vs_liquidity"):
             damp_notes.append("Implausible edge (0.25×)")
         dampened = " · ".join(damp_notes) if damp_notes else "—"
@@ -275,6 +289,7 @@ if open_trades:
             "Bracket": t.get("bracket", "—"),
             "Entry Basis": f"{int(round(entry))}¢",
             "Contracts": t.get("contracts", 0),
+            "Fees": fee_str,
             "Fill Quality": fill_quality,
             "Sized Down By": dampened,
             "Current Market": market_str,
@@ -300,7 +315,9 @@ if closed_trades:
         entry = t.get("entry_price", 0)
         exit_p = t.get("exit_price", None)
         exit_str = f"{int(round(exit_p))}¢" if exit_p is not None else "Settled"
-        realized = t.get("realized_pnl_cents", 0) or 0
+        realized = float(t.get("realized_pnl_cents", 0) or 0)
+        fees = t.get("fees_cents", t.get("entry_fee_cents", 0.0)) or 0.0
+        fee_str = f"{float(fees):.2f}¢" if fees else "—"
 
         req_contracts = t.get("requested_contracts", t.get("contracts", 0))
         req_price = t.get("requested_price", entry)
@@ -313,7 +330,9 @@ if closed_trades:
 
         damp_notes = []
         if t.get("cheap_entry_dampened"):
-            damp_notes.append("Cheap entry (0.5×)")
+            damp_notes.append("Cheap entry (0.65×)")
+        if t.get("hrrr_dampened"):
+            damp_notes.append("HRRR disagreement (0.5×)")
         if t.get("implausible_edge_vs_liquidity"):
             damp_notes.append("Implausible edge (0.25×)")
         dampened = " · ".join(damp_notes) if damp_notes else "—"
@@ -325,10 +344,11 @@ if closed_trades:
             "Bracket": t.get("bracket", "—"),
             "Entry Basis": f"{int(round(entry))}¢",
             "Contracts": t.get("contracts", 0),
+            "Fees": fee_str,
             "Fill Quality": fill_quality,
             "Sized Down By": dampened,
             "Exit Price": exit_str,
-            "Realized P&L": f"{int(round(realized)):+d}¢",
+            "Realized P&L": f"{realized:+.1f}¢",
             "Status": t.get("status", "—")
         })
     df_closed = pd.DataFrame(c_rows)
@@ -366,8 +386,8 @@ else:
 
 # --- 🎯 GROUND TRUTH MODEL SCORECARD ---
 st.subheader("🎯 Ground Truth Model Scorecard (MAE & Bias vs. Actual Observed)")
-st.caption("Measures actual forecast skill against historical station observations from ground_truth_verification.jsonl. "
-           "This feeds the inverse-MAE reliability weighting.")
+st.caption(f"Measures actual forecast skill over the most recent {RELIABILITY_ROLLING_WINDOW} station observations "
+           f"in ground_truth_verification.jsonl. This feeds the inverse-MAE weighting and ±1.5°F bias cap.")
 
 if os.path.exists(VERIF_FILE):
     try:
@@ -377,23 +397,28 @@ if os.path.exists(VERIF_FILE):
             df_v = pd.DataFrame(v_lines)
             rows = []
             for city_code, grp in df_v.groupby("city"):
-                g_mae = grp["gfs_error"].abs().mean()
-                e_mae = grp["ecmwf_error"].abs().mean()
-                h_mae = grp["hrrr_error"].abs().mean()
-                
+                recent = grp.tail(RELIABILITY_ROLLING_WINDOW)
+                g_mae = recent["gfs_error"].abs().mean()
+                e_mae = recent["ecmwf_error"].abs().mean()
+                h_mae = recent["hrrr_error"].abs().mean()
+                g_bias = recent["gfs_error"].mean()
+                e_bias = recent["ecmwf_error"].mean()
+
                 best_model = "GFS"
                 min_mae = g_mae
-                if pd.notnull(e_mae) and e_mae < min_mae:
+                if pd.notnull(e_mae) and (pd.isnull(min_mae) or e_mae < min_mae):
                     best_model = "ECMWF"
                     min_mae = e_mae
-                if pd.notnull(h_mae) and h_mae < min_mae:
+                if pd.notnull(h_mae) and (pd.isnull(min_mae) or h_mae < min_mae):
                     best_model = "Shadow HRRR"
 
                 rows.append({
                     "Station": city_code,
-                    "Ground Truth Settlements": len(grp),
+                    "Rolling / Total Obs": f"{len(recent)} / {len(grp)}",
                     "GFS MAE": f"{g_mae:.2f}°F" if pd.notnull(g_mae) else "—",
+                    "GFS Bias": f"{g_bias:+.2f}°F" if pd.notnull(g_bias) else "—",
                     "ECMWF MAE": f"{e_mae:.2f}°F" if pd.notnull(e_mae) else "—",
+                    "ECMWF Bias": f"{e_bias:+.2f}°F" if pd.notnull(e_bias) else "—",
                     "Shadow HRRR MAE": f"{h_mae:.2f}°F" if pd.notnull(h_mae) else "—",
                     "Best Performing Model": best_model
                 })
@@ -481,8 +506,8 @@ if city_stats:
         tot_pnl = s["realized"] + s["unrealized"]
         scorecard_data.append({
             "City": c,
-            "Realized P&L": f"{s['realized']/100.0:+.2f} USD ({int(round(s['realized'])):+d}¢)",
-            "Unrealized MTM": f"{s['unrealized']/100.0:+.2f} USD ({int(round(s['unrealized'])):+d}¢)",
+            "Realized P&L": f"{s['realized']/100.0:+.2f} USD ({s['realized']:+.1f}¢)",
+            "Unrealized MTM": f"{s['unrealized']/100.0:+.2f} USD ({s['unrealized']:+.1f}¢)",
             "Net P&L": f"{tot_pnl/100.0:+.2f} USD",
             "Trade Distribution": f"{s['closed']} settled | {s['open']} open"
         })
@@ -529,7 +554,7 @@ if os.path.exists(DRIFT_LOG_FILE):
                 for r in drift_records
                 if r.get("cur_bid") is not None and r.get("entry_price") is not None
             ]
-            
+
             if valid_drifts:
                 avg_drift = sum(valid_drifts) / len(valid_drifts)
                 if avg_drift < 0:
@@ -551,7 +576,7 @@ if os.path.exists(DECISION_LOG_FILE):
         with open(DECISION_LOG_FILE, "r") as f:
             lines = f.readlines()
         log_records = [json.loads(line) for line in reversed(lines[-100:])]
-        
+
         if log_records:
             df_log = pd.DataFrame(log_records)
             st.dataframe(df_log, use_container_width=True, hide_index=True)
